@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Wurun is an async OpenAI API wrapper for Jupyter notebooks: HTTP/2 connection pooling, transient-only retries with exponential backoff, and concurrent batch processing over lists or pandas DataFrames.">
     <title>Wurun - Async OpenAI API Wrapper</title>
     <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github-dark.min.css">
@@ -17,7 +18,9 @@
                     <a href="#features" class="hover:text-blue-400">Features</a>
                     <a href="#installation" class="hover:text-blue-400">Installation</a>
                     <a href="#usage" class="hover:text-blue-400">Usage</a>
-                    <a href="https://github.com/Aisuko/wurun" class="bg-blue-600 px-4 py-2 rounded hover:bg-blue-700">GitHub</a>
+                    <a href="#configuration" class="hover:text-blue-400">Configuration</a>
+                    <a href="#errors" class="hover:text-blue-400">Errors</a>
+                    <a href="https://github.com/fairintelligence/wurun" class="bg-blue-600 px-4 py-2 rounded hover:bg-blue-700">GitHub</a>
                 </div>
             </div>
         </div>
@@ -44,7 +47,7 @@
                 </div>
                 <div class="bg-gray-800 p-6 rounded-lg">
                     <h3 class="text-xl font-semibold mb-3 text-blue-400">Robust Retry Logic</h3>
-                    <p>Exponential backoff for rate limits and errors with configurable attempts</p>
+                    <p>Exponential backoff for rate limits, timeouts and 5xx &mdash; and fail-fast on errors retrying cannot fix</p>
                 </div>
                 <div class="bg-gray-800 p-6 rounded-lg">
                     <h3 class="text-xl font-semibold mb-3 text-blue-400">Batch Processing</h3>
@@ -80,7 +83,11 @@
                 </div>
                 <div>
                     <h3 class="text-lg font-semibold mb-2">Development</h3>
-                    <pre><code class="language-bash">pip install wurun[dev]</code></pre>
+                    <pre><code class="language-bash">pip install -e ".[dev,dataframe]"</code></pre>
+                </div>
+                <div>
+                    <h3 class="text-lg font-semibold mb-2">Requirements</h3>
+                    <p class="text-gray-300">Python 3.10 or newer. Works with the OpenAI API, Azure OpenAI, and any OpenAI-compatible endpoint.</p>
                 </div>
             </div>
         </div>
@@ -106,23 +113,91 @@ messages = [{"role": "user", "content": "Explain asyncio"}]
 answer = await Wurun.ask(messages)
 print(answer)
 
+# Control the response
+answer = await Wurun.ask(
+    messages,
+    max_tokens=512,      # default: 1024
+    temperature=0.7,     # default: 0
+)
+
 # Cleanup
 await Wurun.close()</code></pre>
                 </div>
                 <div>
                     <h3 class="text-xl font-semibold mb-4">Batch Processing</h3>
-                    <pre><code class="language-python"># Batch processing
+                    <pre><code class="language-python"># Ordered results
 questions = [
     [{"role": "user", "content": "What is Python?"}],
     [{"role": "user", "content": "What is JavaScript?"}]
 ]
 answers = await Wurun.run_gather(questions, concurrency=2)
 
-# DataFrame processing
+# Or stream them as they finish: (index, answer)
+for idx, answer in await Wurun.run_as_completed(questions, concurrency=2):
+    print(idx, answer)
+
+# DataFrame processing (order is preserved)
 import pandas as pd
 df = pd.DataFrame({'messages': questions})
-answers = await Wurun.run_dataframe(df, 'messages')
-df['answers'] = answers</code></pre>
+df['answer'] = await Wurun.run_dataframe(
+    df, 'messages', concurrency=2, max_tokens=512
+)</code></pre>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section id="configuration" class="py-16 bg-gray-800">
+        <div class="max-w-6xl mx-auto px-4">
+            <h2 class="text-3xl font-bold text-center mb-12">Configuration</h2>
+            <div class="grid lg:grid-cols-2 gap-8">
+                <div>
+                    <pre><code class="language-python">await Wurun.setup(
+    endpoint="https://api.openai.com/v1",
+    api_key="your-key",
+    deployment_name="gpt-3.5-turbo",
+    timeout=60.0,        # per-request cap, seconds
+    max_connections=32,
+    max_keepalive=16,
+    http2=True,
+    max_retries=2,       # SDK-level retries
+)</code></pre>
+                </div>
+                <div class="space-y-4">
+                    <p><code class="bg-gray-700 px-2 py-1 rounded">timeout</code> is the per-request cap. Calls inherit it unless they pass their own <code class="bg-gray-700 px-2 py-1 rounded">timeout</code>.</p>
+                    <p><code class="bg-gray-700 px-2 py-1 rounded">setup()</code> is safe to call again in the same kernel. The connection pool is reused when the pool settings are unchanged, and rebuilt when <code class="bg-gray-700 px-2 py-1 rounded">timeout</code>, <code class="bg-gray-700 px-2 py-1 rounded">max_connections</code>, <code class="bg-gray-700 px-2 py-1 rounded">max_keepalive</code> or <code class="bg-gray-700 px-2 py-1 rounded">http2</code> differ &mdash; so re-running your setup cell with a new value actually takes effect.</p>
+                    <div class="bg-gray-900 border-l-4 border-yellow-500 p-4 rounded">
+                        <p class="font-semibold text-yellow-400 mb-1">Retry budget</p>
+                        <p class="text-sm"><code class="bg-gray-700 px-2 py-1 rounded">max_retries</code> is applied by the OpenAI SDK underneath <code class="bg-gray-700 px-2 py-1 rounded">ask(attempts=...)</code>. The worst case is <code class="bg-gray-700 px-2 py-1 rounded">attempts &times; (max_retries + 1)</code> HTTP requests &mdash; 15 with the defaults. Lower either one for a tighter bound.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <section id="errors" class="py-16">
+        <div class="max-w-6xl mx-auto px-4">
+            <h2 class="text-3xl font-bold text-center mb-12">Error Handling</h2>
+            <div class="grid lg:grid-cols-2 gap-8">
+                <div>
+                    <p class="mb-4"><code class="bg-gray-700 px-2 py-1 rounded">ask()</code> never raises on API failures &mdash; it returns an <code class="bg-gray-700 px-2 py-1 rounded">"[ERROR] ..."</code> string so one bad row cannot abort a whole batch. Use <code class="bg-gray-700 px-2 py-1 rounded">return_meta=True</code> to detect failures reliably instead of matching on the string.</p>
+                    <pre><code class="language-python">answer, meta = await Wurun.ask(messages, return_meta=True)
+
+if meta["error"]:
+    print(f"failed: {meta['error_type']}")
+else:
+    print(f"{meta['latency']:.2f}s, {meta['retries']} retries")</code></pre>
+                </div>
+                <div>
+                    <h3 class="text-lg font-semibold mb-3">Metadata fields</h3>
+                    <ul class="space-y-2 text-sm mb-6">
+                        <li><code class="bg-gray-700 px-2 py-1 rounded">latency</code> - seconds elapsed, including retry backoff</li>
+                        <li><code class="bg-gray-700 px-2 py-1 rounded">retries</code> - retries used (0 on first-attempt success)</li>
+                        <li><code class="bg-gray-700 px-2 py-1 rounded">error</code> - True if the answer is an error string</li>
+                        <li><code class="bg-gray-700 px-2 py-1 rounded">error_type</code> - exception name, or None on success</li>
+                    </ul>
+                    <h3 class="text-lg font-semibold mb-3">What gets retried</h3>
+                    <p class="text-sm">Only transient failures: rate limits, connection and timeout errors, HTTP 408/429, and any 5xx. Non-retryable statuses such as 400, 401, 403 and 404 return immediately rather than burning the retry budget on a request that cannot succeed.</p>
                 </div>
             </div>
         </div>
@@ -131,6 +206,7 @@ df['answers'] = answers</code></pre>
     <section class="py-16 bg-gray-800">
         <div class="max-w-4xl mx-auto px-4">
             <h2 class="text-3xl font-bold text-center mb-8">API Reference</h2>
+            <p class="text-center text-gray-300 mb-8">Every call accepts <code class="bg-gray-700 px-2 py-1 rounded">max_tokens</code>, <code class="bg-gray-700 px-2 py-1 rounded">temperature</code> and <code class="bg-gray-700 px-2 py-1 rounded">timeout</code>; every batch call also accepts <code class="bg-gray-700 px-2 py-1 rounded">concurrency</code> and <code class="bg-gray-700 px-2 py-1 rounded">return_meta</code>.</p>
             <div class="grid md:grid-cols-2 gap-8">
                 <div>
                     <h3 class="text-lg font-semibold mb-3">Setup & Teardown</h3>
@@ -143,14 +219,14 @@ df['answers'] = answers</code></pre>
                     <h3 class="text-lg font-semibold mb-3">Single Calls</h3>
                     <ul class="space-y-2 text-sm">
                         <li><code class="bg-gray-700 px-2 py-1 rounded">Wurun.ask()</code> - Single API call with retry</li>
-                        <li><code class="bg-gray-700 px-2 py-1 rounded">return_meta=True</code> - Include latency and retry count</li>
+                        <li><code class="bg-gray-700 px-2 py-1 rounded">return_meta=True</code> - Return (answer, meta) with latency, retries and error info</li>
                     </ul>
                 </div>
                 <div>
                     <h3 class="text-lg font-semibold mb-3">Batch Processing</h3>
                     <ul class="space-y-2 text-sm">
                         <li><code class="bg-gray-700 px-2 py-1 rounded">Wurun.run_gather()</code> - Preserve input order</li>
-                        <li><code class="bg-gray-700 px-2 py-1 rounded">Wurun.run_as_completed()</code> - Process as results finish</li>
+                        <li><code class="bg-gray-700 px-2 py-1 rounded">Wurun.run_as_completed()</code> - Yield (index, answer) in completion order</li>
                         <li><code class="bg-gray-700 px-2 py-1 rounded">Wurun.run_dataframe()</code> - Process DataFrame columns</li>
                     </ul>
                 </div>
@@ -167,10 +243,11 @@ df['answers'] = answers</code></pre>
 
     <footer class="bg-gray-900 py-8">
         <div class="max-w-6xl mx-auto px-4 text-center">
-            <p class="text-gray-400">© 2024 Wurun Contributors. Licensed under MIT.</p>
+            <p class="text-gray-400">© 2026 Wurun Contributors. Licensed under the Apache License 2.0.</p>
             <div class="mt-4 space-x-4">
-                <a href="https://github.com/Aisuko/wurun" class="text-blue-400 hover:text-blue-300">GitHub</a>
+                <a href="https://github.com/fairintelligence/wurun" class="text-blue-400 hover:text-blue-300">GitHub</a>
                 <a href="https://pypi.org/project/wurun/" class="text-blue-400 hover:text-blue-300">PyPI</a>
+                <a href="https://www.kaggle.com/code/aisuko/manually-testing-wurun" class="text-blue-400 hover:text-blue-300">Kaggle Demo</a>
             </div>
         </div>
     </footer>

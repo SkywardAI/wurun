@@ -1,10 +1,11 @@
 import asyncio
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import pytest_asyncio
-from openai import RateLimitError
+from openai import NOT_GIVEN, APIStatusError, AuthenticationError, RateLimitError
 
 from wurun import Wurun
 
@@ -121,10 +122,58 @@ async def test_run_gather(setup_wurun):
 
 @pytest.mark.asyncio
 async def test_run_as_completed(setup_wurun):
-    """Test batch processing with as_completed."""
-    # Skip this complex test - the method works but is hard to mock properly
-    # due to asyncio.as_completed behavior with task attributes
-    pass
+    """Test batch processing with as_completed returns every index exactly once."""
+    with patch("wurun.Wurun._chat_once", return_value="response"):
+        messages_list = [[{"role": "user", "content": f"test{i}"}] for i in range(4)]
+        results = await Wurun.run_as_completed(messages_list, concurrency=4)
+
+        assert len(results) == 4
+        assert sorted(idx for idx, _ in results) == [0, 1, 2, 3]
+        assert all(answer == "response" for _, answer in results)
+
+
+@pytest.mark.asyncio
+async def test_run_as_completed_yields_in_completion_order(setup_wurun):
+    """Slowest prompt must come back last, regardless of input position."""
+
+    async def variable_delay(*, messages, **kwargs):
+        # messages[0]["content"] is "test0".."test2"; make index 0 the slowest.
+        idx = int(messages[0]["content"][-1])
+        await asyncio.sleep(0.05 * (3 - idx))
+        return f"answer{idx}"
+
+    with patch("wurun.Wurun._chat_once", side_effect=variable_delay):
+        messages_list = [[{"role": "user", "content": f"test{i}"}] for i in range(3)]
+        results = await Wurun.run_as_completed(messages_list, concurrency=3)
+
+        assert [idx for idx, _ in results] == [2, 1, 0]
+        assert [answer for _, answer in results] == ["answer2", "answer1", "answer0"]
+
+
+@pytest.mark.asyncio
+async def test_run_as_completed_cancels_stragglers_on_failure(setup_wurun):
+    """An unexpected exception must not leave sibling tasks running."""
+    started = []
+
+    async def boom_or_hang(*, messages, **kwargs):
+        idx = int(messages[0]["content"][-1])
+        started.append(idx)
+        if idx == 0:
+            # TypeError is not in ask()'s caught set - e.g. a malformed messages payload.
+            raise TypeError("unexpected, not caught by ask()")
+        await asyncio.sleep(10)
+        return "never"
+
+    with patch("wurun.Wurun._chat_once", side_effect=boom_or_hang):
+        messages_list = [[{"role": "user", "content": f"test{i}"}] for i in range(3)]
+        with pytest.raises(TypeError):
+            await Wurun.run_as_completed(messages_list, concurrency=3)
+
+    assert started == [0, 1, 2]
+
+    # All siblings were cancelled rather than left pending.
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+    assert pending == []
 
 
 @pytest.mark.asyncio
@@ -264,3 +313,167 @@ async def test_run_dataframe_no_pandas(setup_wurun):
     with patch("wurun.pd", None):
         with pytest.raises(ImportError, match="pandas is required"):
             await Wurun.run_dataframe({}, "messages")
+
+
+@pytest.mark.skipif(not HAS_PANDAS, reason="pandas not available")
+@pytest.mark.asyncio
+async def test_run_dataframe_missing_column(setup_wurun):
+    """A wrong column name should fail loudly, not with a bare KeyError from pandas."""
+    df = pd.DataFrame({"messages": [[{"role": "user", "content": "test"}]]})
+
+    with pytest.raises(KeyError, match="not found in DataFrame"):
+        await Wurun.run_dataframe(df, "prompts")
+
+
+# ---------- timeout handling ----------
+
+
+def _status_error(cls, status_code):
+    """Build an openai APIStatusError subclass instance with a given status code."""
+    request = httpx.Request("POST", "https://test.api.com/v1/chat/completions")
+    response = httpx.Response(status_code, request=request)
+    return cls("boom", response=response, body=None)
+
+
+@pytest.mark.asyncio
+async def test_timeout_none_is_not_forwarded_to_sdk(setup_wurun):
+    """timeout=None must inherit the client timeout, not disable it.
+
+    Passing an explicit None to the OpenAI SDK counts as "given" and turns the timeout off
+    entirely, so a hung request would block a semaphore slot forever.
+    """
+    with patch.object(Wurun._client.chat.completions, "create", new_callable=AsyncMock) as mock_create:
+        mock_create.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content="ok"))])
+
+        await Wurun.ask([{"role": "user", "content": "test"}])
+
+        assert mock_create.call_args.kwargs["timeout"] is NOT_GIVEN
+
+
+@pytest.mark.asyncio
+async def test_explicit_timeout_is_forwarded(setup_wurun):
+    """An explicit per-request timeout still overrides the client default."""
+    with patch.object(Wurun._client.chat.completions, "create", new_callable=AsyncMock) as mock_create:
+        mock_create.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content="ok"))])
+
+        await Wurun.ask([{"role": "user", "content": "test"}], timeout=12.5)
+
+        assert mock_create.call_args.kwargs["timeout"] == 12.5
+
+
+@pytest.mark.asyncio
+async def test_default_setup_timeout_is_usable():
+    """The default timeout must be long enough for a real completion."""
+    await Wurun.setup(endpoint="https://test.api.com/v1", api_key="k", deployment_name="m", http2=False)
+    try:
+        assert Wurun._http_client.timeout.read >= 30.0
+    finally:
+        await Wurun.close()
+
+
+# ---------- retry classification & error metadata ----------
+
+
+@pytest.mark.asyncio
+async def test_attempts_must_be_positive(setup_wurun):
+    """attempts=0 used to crash with a TypeError on unpacking None."""
+    with pytest.raises(ValueError, match="attempts must be >= 1"):
+        await Wurun.ask([{"role": "user", "content": "test"}], attempts=0)
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_status_fails_fast(setup_wurun):
+    """A 401 will fail identically on retry, so it must not burn the retry budget."""
+    with patch("wurun.Wurun._chat_once") as mock_create:
+        mock_create.side_effect = _status_error(AuthenticationError, 401)
+
+        result, meta = await Wurun.ask(
+            [{"role": "user", "content": "test"}], attempts=5, initial_backoff=0.01, return_meta=True
+        )
+
+        assert mock_create.call_count == 1
+        assert meta["retries"] == 0
+        assert meta["error"] is True
+        assert meta["error_type"] == "AuthenticationError"
+        assert "[ERROR] AuthenticationError" in result
+
+
+@pytest.mark.asyncio
+async def test_server_error_is_retried(setup_wurun):
+    """5xx is transient and must be retried."""
+    with patch("wurun.Wurun._chat_once") as mock_create:
+        mock_create.side_effect = [_status_error(APIStatusError, 503), "success"]
+
+        result = await Wurun.ask([{"role": "user", "content": "test"}], attempts=3, initial_backoff=0.01)
+
+        assert result == "success"
+        assert mock_create.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_meta_marks_success(setup_wurun):
+    """A successful call must report error=False so callers can filter reliably."""
+    with patch("wurun.Wurun._chat_once", return_value="fine"):
+        _, meta = await Wurun.ask([{"role": "user", "content": "test"}], return_meta=True)
+
+        assert meta["error"] is False
+        assert meta["error_type"] is None
+
+
+@pytest.mark.asyncio
+async def test_meta_marks_exhausted_retries(setup_wurun):
+    """Exhausting retries must be reported as an error, not just an [ERROR] string."""
+    with patch("wurun.Wurun._chat_once") as mock_create:
+        mock_create.side_effect = RateLimitError("rate limited", response=MagicMock(request=MagicMock()), body=None)
+
+        _, meta = await Wurun.ask(
+            [{"role": "user", "content": "test"}], attempts=2, initial_backoff=0.01, return_meta=True
+        )
+
+        assert meta["error"] is True
+        assert meta["error_type"] == "RateLimitError"
+        assert meta["retries"] == 1
+
+
+# ---------- setup / pool reuse ----------
+
+
+@pytest.mark.asyncio
+async def test_setup_reuses_pool_when_settings_match():
+    """Re-running the setup cell in a notebook must not churn the connection pool."""
+    await Wurun.setup(endpoint="https://test.api.com/v1", api_key="k", deployment_name="m", http2=False)
+    first_pool = Wurun._http_client
+    try:
+        await Wurun.setup(endpoint="https://other.api.com/v1", api_key="k2", deployment_name="m2", http2=False)
+        assert Wurun._http_client is first_pool
+        assert Wurun._deployment == "m2"
+    finally:
+        await Wurun.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_rebuilds_pool_when_settings_change():
+    """Changed pool settings must actually take effect instead of being silently ignored."""
+    await Wurun.setup(endpoint="https://test.api.com/v1", api_key="k", deployment_name="m", http2=False, timeout=10.0)
+    first_pool = Wurun._http_client
+    try:
+        await Wurun.setup(
+            endpoint="https://test.api.com/v1", api_key="k", deployment_name="m", http2=False, timeout=45.0
+        )
+        assert Wurun._http_client is not first_pool
+        assert first_pool.is_closed
+        assert Wurun._http_client.timeout.read == 45.0
+    finally:
+        await Wurun.close()
+
+
+@pytest.mark.asyncio
+async def test_close_resets_all_state():
+    """close() must leave no stale class state behind."""
+    await Wurun.setup(endpoint="https://test.api.com/v1", api_key="k", deployment_name="m", http2=False)
+    await Wurun.close()
+
+    assert Wurun._http_client is None
+    assert Wurun._client is None
+    assert Wurun._deployment is None
+    assert Wurun._pool_config is None

@@ -2,22 +2,26 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, dev ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, dev ]
+
+env:
+  LINT_PATHS: wurun.py test_wurun.py scripts/update_version.py
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
     - uses: actions/checkout@v4
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
 
@@ -25,22 +29,9 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install .[dev,dataframe]
-        pip install flake8 black isort
-
-    - name: Code quality checks
-      run: |
-        # Check code formatting
-        black --check wurun.py test_wurun.py
-        
-        # Check import sorting
-        isort --check-only wurun.py test_wurun.py
-        
-        # Lint code
-        flake8 wurun.py test_wurun.py --max-line-length=120 --ignore=E203,W503
 
     - name: Run tests
-      run: |
-        pytest test_wurun.py -v --tb=short
+      run: pytest test_wurun.py -v --tb=short
 
   code-quality:
     runs-on: ubuntu-latest
@@ -48,24 +39,43 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
-        python-version: "3.11"
+        python-version: "3.12"
 
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
         pip install .[dev,dataframe]
-        pip install flake8 black isort mypy
 
     - name: Format check
-      run: black --check --diff wurun.py test_wurun.py
+      run: black --check --diff $LINT_PATHS
 
     - name: Import sort check
-      run: isort --check-only --diff wurun.py test_wurun.py
+      run: isort --check-only --diff $LINT_PATHS
 
     - name: Lint
-      run: flake8 wurun.py test_wurun.py --max-line-length=120 --ignore=E203,W503
+      run: flake8 $LINT_PATHS --max-line-length=120 --ignore=E203,W503
 
     - name: Type check
       run: mypy wurun.py --ignore-missing-imports
+
+  release-tooling:
+    # The version bumper rewrites pyproject.toml on every release; an unanchored regex
+    # here silently corrupted [tool.mypy] python_version once already.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Version bump must touch only the version lines
+      run: |
+        python scripts/update_version.py 9.9.9
+        grep -q '^version = "9.9.9"$' pyproject.toml
+        grep -q '^python_version = "3.10"$' pyproject.toml
+        grep -q '^__version__ = "9.9.9"$' wurun.py
+        grep -q '^version: 9.9.9$' CITATION.cff
