@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        # Every version requires-python = ">=3.10" claims to support is tested here.
+        # 3.10 is also the only job that resolves pandas 2.x instead of 3.x.
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
     - uses: actions/checkout@v4
@@ -33,6 +35,26 @@ jobs:
     - name: Run tests
       run: pytest test_wurun.py -v --tb=short
 
+  dependency-floors:
+    # The matrix above always resolves the newest release of every dependency, so a wrong
+    # lower bound in pyproject.toml stays invisible there. This job installs the oldest
+    # version each direct requirement allows and runs the suite against it. Pinned to the
+    # oldest supported Python, since floors that old have no wheels for newer interpreters.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+
+    - name: Install dependencies at their declared floors
+      run: |
+        uv venv --python 3.10
+        uv pip install --resolution lowest-direct .[dev,dataframe]
+
+    - name: Run tests
+      run: .venv/bin/python -m pytest test_wurun.py -v --tb=short
+
   code-quality:
     runs-on: ubuntu-latest
     steps:
@@ -41,7 +63,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: "3.12"
+        python-version: "3.14"
 
     - name: Install dependencies
       run: |
@@ -70,7 +92,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: "3.12"
+        python-version: "3.14"
 
     - name: Version bump must touch only the version lines
       run: |
