@@ -23,12 +23,15 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Scientific/Engineering :: Artificial Intelligence"
 ]
+# Floors are the oldest releases that actually work, verified by the lowest-direct CI job.
+# openai < 1.13.4 does not export NOT_GIVEN at the top level (see the import in wurun.py).
 dependencies = [
     "httpx[http2]>=0.24.0",
-    "openai>=1.0.0"
+    "openai>=1.13.4"
 ]
 
 [tool.setuptools]
@@ -65,8 +68,10 @@ testpaths = ["test_wurun.py"]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0.0",
-    "pytest-asyncio>=0.23.0",
+    # pytest-asyncio 0.24.0 is the first release with asyncio_default_fixture_loop_scope
+    # (set under [tool.pytest.ini_options]); it in turn requires pytest >= 8.2.
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.24.0",
     "black>=23.0.0",
     "flake8>=6.0.0",
     "isort>=5.12.0",
@@ -74,6 +79,8 @@ dev = [
     "python-dotenv>=1.0.0"
 ]
 dataframe = [
-    "pandas>=1.0.0"
+    # run_dataframe only needs .columns and .tolist(), but pandas < 2.2.2 is not
+    # binary-compatible with numpy 2.x, which is what a fresh install pulls in.
+    "pandas>=2.2.2"
 ]
 
